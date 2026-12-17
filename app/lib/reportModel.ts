@@ -76,14 +76,16 @@ export function buildReportModel(patient:Patient,visit:Visit|undefined,readings:
  const classification=classificationText(patient,visit);
  const detectedPattern=patternFor(stats,settings.patternThresholdPct??30),mildPost=( ["breakfast","lunch","dinner"] as const).some(key=>stats[key].above&&stats[key].pct<50),pattern=mildPost?detectedPattern:(visit?.glucosePattern||detectedPattern);
  const glucoseText=keys.map(key=>statements[key]).join("; ")+`.`;
- const assessment=`${gestationalAge} G${patient.gravida}P${patient.para} with ${classification}${currentTherapy?` on ${currentTherapy}`:""}. ${glucoseText} Overall, ${stats.atGoal}% of readings are within target. Pattern: ${pattern}.`;
- const summary=`${gestationalAge} G${patient.gravida}P${patient.para} with ${classification} on ${currentTherapy} at presentation. ${glucoseText}${medicationChange!=="None"?` ${medicationChange.replace(": "," increased from ").replace(" → "," to ")} today.${newTherapy?` Updated regimen: ${newTherapy}.`:""}`:""} Follow-up: ${visit?.followUp||"as documented"}.`;
+ const missingDocumentation = "Not documented in this encounter.";
+ const assessment = visit?.assessment?.trim() ? visit.assessment : missingDocumentation;
+ const summary = visit?.summary?.trim() ? visit.summary : missingDocumentation;
+ const plan = visit?.plan?.trim() ? visit.plan : missingDocumentation;
  const medicationPlan=structuredChange?`${Number(structuredChange.to.dose)>Number(structuredChange.from.dose)?"Increase":Number(structuredChange.to.dose)<Number(structuredChange.from.dose)?"Decrease":"Change"} ${structuredChange.medication} from ${formatRegimen(structuredChange.from).replace(`${structuredChange.medication} `,"")} to ${formatRegimen(structuredChange.to).replace(`${structuredChange.medication} `,"")}`:"";
  const isDraft=!visit||visit.status==="Draft"||visit.status==="Editing Finalized Visit";
  const isRevised=Boolean(visit?.version&&visit.version>1)||visit?.status==="Refinalized";
  const isFinalized=!isDraft;
  const footerText=isFinalized?"Finalized clinical documentation. Clinical decision support only.":"Draft clinical documentation. Not yet finalized by the treating clinician.";
- return {visitDate,gestationalAge,stats,statements,currentTherapy,newTherapy,therapyLabel:medicationChange!=="None"?"Therapy on Presentation":"Current Therapy",medicationChange,medicationPlan,classification,pattern,glucoseText,assessment,summary,maternalFindings:maternalLine(patient,visit),isDraft,isFinalized,isRevised,showSignature:isFinalized,footerText,finalizedAt:visit?.finalizedAt,originalFinalizedAt:visit?.originalFinalizedAt,revisionReason:visit?.revisionReason,version:visit?.version||1,followUp:visit?.nextFollowUp?fmt(visit.nextFollowUp):visit?.followUp||""};
+ return {visitDate,gestationalAge,stats,statements,currentTherapy,newTherapy,therapyLabel:medicationChange!=="None"?"Therapy on Presentation":"Current Therapy",medicationChange,medicationPlan,classification,pattern,glucoseText,assessment,plan,summary,maternalFindings:maternalLine(patient,visit),isDraft,isFinalized,isRevised,showSignature:isFinalized,footerText,finalizedAt:visit?.finalizedAt,originalFinalizedAt:visit?.originalFinalizedAt,revisionReason:visit?.revisionReason,version:visit?.version||1,followUp:visit?.nextFollowUp?fmt(visit.nextFollowUp):visit?.followUp||""};
 }
 
 export function validateVisitConsistency(patient:Patient,visit:Visit,readings:Reading[],medications:Medication[],settings:Settings){

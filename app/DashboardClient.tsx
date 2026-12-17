@@ -43,12 +43,13 @@ import {
   bmi,
   fmt,
   gestation,
+  gestationAt,
   gestationDays,
 } from "./lib/clinical";
 import { migrateData } from "./lib/migrate";
 import { WeeklySnapshot } from "./components/WeeklySnapshot";
 import { GdmClinicalSummary } from "./components/GdmClinicalSummary";
-import { buildClinicalSummary, reportPlanItems } from "./lib/reportSummary";
+import { buildClinicalSummary } from "./lib/reportSummary";
 import {
   buildReportModel,
   patientForNewReport,
@@ -519,12 +520,15 @@ export default function Home() {
     [tab, setTab] = useState("Overview"),
     [menu, setMenu] = useState(false),
     [patientModal, setPatientModal] = useState<"new" | "edit" | null>(null),
-    [visitOpen, setVisitOpen] = useState(false),
+    [visitOpen, setVisitOpen] = useState<VisitDraftIdentity | null>(null),
     [reportPatient, setReportPatient] = useState<string | null>(null),
     [reportId, setReportId] = useState<string | null>(null),
+    [reportVisitId, setReportVisitId] = useState<string | null>(null),
     [detailVisit, setDetailVisit] = useState<string | null>(null),
     [query, setQuery] = useState("");
   const saveQueue = useRef<Promise<unknown>>(Promise.resolve());
+  const latestDrafts = useRef<Record<string, unknown>>({});
+  const draftWrites = useRef<Promise<void>>(Promise.resolve());
   const latestData = useRef<AppData>(demoData);
   const saveRevision = useRef(0);
   useEffect(() => {
@@ -540,7 +544,8 @@ export default function Home() {
         if (active) {
           latestData.current = initial;
           setData0(initial);
-          setDrafts(server.drafts || {});
+          latestDrafts.current = server.drafts || {};
+          setDrafts(latestDrafts.current);
         }
       } catch {
         if (active) {
@@ -608,6 +613,9 @@ export default function Home() {
   };
   const patient =
     data.patients.find((x) => x.id === patientId) || data.patients[0];
+  const patientDrafts = (patient ? weeklyDrafts(drafts[patient.id], patient.id) : [])
+    .filter((draft) => !data.visits.some((visit) => visit.id === draft.visitId && visit.status !== "Draft"));
+  const newVisit = () => setVisitOpen({ visitId: newId("visit"), visitDate: localDateToday() });
   const openPatient = (id: string, t = "Overview") => {
     sendAudit({ action: "patient.viewed", patientId: id, entityType: "patient", entityId: id });
     if (t === "Glucose") sendAudit({ action: "glucose.reviewed", patientId: id, entityType: "patient", entityId: id, details: "Success" });
@@ -738,7 +746,7 @@ export default function Home() {
             {saved}
           </span>
           {page === "Patient" && (
-            <Btn onClick={() => setVisitOpen(true)}>
+            <Btn onClick={newVisit}>
               <Plus /> New Visit
             </Btn>
           )}
@@ -759,6 +767,12 @@ export default function Home() {
             />
           )}{" "}
           {page === "Patient" && patient && (
+            <>
+            {patientDrafts.map((draft) => (
+              <Btn key={draft.visitId} kind="secondary" onClick={() => setVisitOpen(draft)}>
+                Resume Draft · {draft.type} · {fmt(draft.visitDate)} · Step {draft.step}
+              </Btn>
+            ))}
             <PatientPage
               data={data}
               p={patient}
@@ -766,10 +780,11 @@ export default function Home() {
               setTab={setTab}
               save={save}
               edit={() => setPatientModal("edit")}
-              newVisit={() => setVisitOpen(true)}
-              report={() => setReportPatient(patient.id)}
+              newVisit={newVisit}
+              report={(savedReportId) => setReportPatient(savedReportId ?? patient.id)}
               allPatients={() => setPage("Patients")}
             />
+            </>
           )}{" "}
           {page === "Visits" && (
             <GlobalVisits
@@ -813,29 +828,36 @@ export default function Home() {
       )}
       {visitOpen && patient && (
         <VisitFlowFast
+          key={visitOpen.visitId}
+          identity={visitOpen}
           p={patient}
           data={data}
-          savedDraft={drafts[patient.id]}
-          draftSaved={(draft) => setDrafts((current) => {
-            const next = { ...current };
-            if (draft) next[patient.id] = draft;
-            else delete next[patient.id];
-            return next;
-          })}
-          close={() => setVisitOpen(false)}
-          save={async (next) => {
-            const result = await save(next);
-            setVisitOpen(false);
-            return result;
+          savedDraft={patientDrafts.find((draft) => draft.visitId === visitOpen.visitId)}
+          draftSaved={(draft) => {
+            const write = draftWrites.current.catch(() => {}).then(async () => {
+              const entries = weeklyDrafts(latestDrafts.current[patient.id], patient.id)
+                .filter((entry) => entry.visitId !== visitOpen.visitId);
+              if (draft) entries.push(draft);
+              const record = { visits: entries };
+              await clinicalDataApi.saveDraft(patient.id, record);
+              latestDrafts.current = { ...latestDrafts.current, [patient.id]: record };
+              setDrafts(latestDrafts.current);
+            });
+            draftWrites.current = write;
+            return write;
           }}
+          close={() => setVisitOpen(null)}
+          save={save}
           report={() => {
-            setVisitOpen(false);
+            setReportVisitId(visitOpen.visitId);
+            setVisitOpen(null);
             setReportPatient(patient.id);
           }}
         />
       )}
       {reportPatient && (
         <ReportViewPdf
+          visitId={reportVisitId ?? undefined}
           data={data}
           p={
             data.patients.find((x) => x.id === reportPatient) ||
@@ -851,10 +873,12 @@ export default function Home() {
               : reportId || undefined
           }
           close={() => {
+            setReportVisitId(null);
             setReportPatient(null);
             setReportId(null);
           }}
           backToVisit={() => {
+            setReportVisitId(null);
             setReportPatient(null);
             setReportId(null);
             setTab("Visits");
@@ -1182,7 +1206,7 @@ function PatientPage({
   save: (d: AppData | ((current: AppData) => AppData)) => void;
   edit: () => void;
   newVisit: () => void;
-  report: () => void;
+  report: (savedReportId?: string) => void;
   allPatients: () => void;
 }) {
   const readings = data.readings.filter((x) => x.patientId === p.id),
@@ -1221,7 +1245,7 @@ function PatientPage({
           <Btn kind="secondary" onClick={edit}>
             Edit Patient
           </Btn>
-          <Btn kind="secondary" onClick={report}>
+          <Btn kind="secondary" onClick={() => report()}>
             <FileText /> Generate OB Report
           </Btn>
         </div>
@@ -1963,7 +1987,7 @@ function PatientReports({
   report,
 }: {
   reports: ReportType[];
-  report: () => void;
+  report: (savedReportId?: string) => void;
 }) {
   return (
     <div className="stack">
@@ -1972,23 +1996,24 @@ function PatientReports({
           <h2>Reports</h2>
           <p>Reports generated for this patient only.</p>
         </span>
-        <Btn onClick={report}>
+        <Btn onClick={() => report()}>
           <FileText /> Generate OB Report
         </Btn>
       </div>
-      <section className="card report-row">
+      {reports.map((savedReport) => (
+      <section className="card report-row" key={savedReport.id}>
         <FileText />
         <span>
           <h3>GESTATIONAL DIABETES MANAGEMENT REPORT</h3>
           <p>
-            {reports.length} saved report record
-            {reports.length === 1 ? "" : "s"}
+            {fmt(savedReport.snapshot?.visit?.date || savedReport.date)} · Visit version {savedReport.visitVersion || 1} · {savedReport.snapshot?.visit?.type || savedReport.type}
           </p>
         </span>
-        <Btn kind="secondary" onClick={report}>
+        <Btn kind="secondary" onClick={() => report(savedReport.id)}>
           View / Print
         </Btn>
       </section>
+      ))}
     </div>
   );
 }
@@ -2891,7 +2916,9 @@ function VisitFlow({
   );
 }
 
-type WeeklyVisitDraft = {
+type VisitDraftIdentity = { visitId: string; visitDate: string };
+
+type WeeklyVisitDraft = VisitDraftIdentity & {
   kind: "weekly-follow-up";
   step: number;
   period: string;
@@ -2929,10 +2956,25 @@ type WeeklyVisitDraft = {
   fetalSurveillance: string;
   deliveryPlanning: string;
   assessment: string;
+  assessmentEdited?: boolean;
+  therapyAtStart?: ReturnType<typeof snapshotActiveTherapy>;
   summary: string;
 };
 
+function weeklyDrafts(record: unknown, patientId: string): WeeklyVisitDraft[] {
+  if (!record || typeof record !== "object") return [];
+  const stored = record as { visits?: WeeklyVisitDraft[] } & Partial<WeeklyVisitDraft>;
+  if (Array.isArray(stored.visits)) return stored.visits;
+  if (stored.kind !== "weekly-follow-up") return [];
+  return [{
+    ...stored,
+    visitId: stored.visitId || `visit-legacy-${patientId}`,
+    visitDate: stored.visitDate || localDateToday(),
+  } as WeeklyVisitDraft];
+}
+
 function VisitFlowFast({
+  identity,
   p,
   data,
   savedDraft,
@@ -2941,12 +2983,13 @@ function VisitFlowFast({
   save,
   report,
 }: {
+  identity: VisitDraftIdentity;
   p: Patient;
   data: AppData;
   savedDraft?: unknown;
-  draftSaved: (draft: WeeklyVisitDraft | null) => void;
+  draftSaved: (draft: WeeklyVisitDraft | null) => Promise<void>;
   close: () => void;
-  save: (d: AppData) => void | Promise<unknown>;
+  save: (update: (current: AppData) => AppData) => Promise<unknown>;
   report: () => void;
 }) {
   const persistedDraft = savedDraft && typeof savedDraft === "object"
@@ -2954,16 +2997,25 @@ function VisitFlowFast({
       : undefined,
     prior = data.visits
       .filter((v) => v.patientId === p.id && v.status !== "Draft")
-      .sort((a, b) => b.date.localeCompare(a.date))[0],
+      .sort((a, b) => b.date.localeCompare(a.date) ||
+        (b.finalizedAt || "").localeCompare(a.finalizedAt || ""))[0],
     activeMeds = data.medications.filter(
       (m) => m.patientId === p.id && m.status === "Active",
     ),
     allReadings = data.readings.filter((r) => r.patientId === p.id);
   const [therapyAtStart] = useState(() =>
-    snapshotActiveTherapy(data.medications, p.id),
+    persistedDraft?.therapyAtStart ?? snapshotActiveTherapy(data.medications, p.id),
   );
-  const [step, setStep] = useState(persistedDraft?.step || 1),
+  const savedStep = persistedDraft?.step;
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const draftQueue = useRef<Promise<void>>(Promise.resolve());
+  const finalizingRef = useRef(false);
+  const [step, setStep] = useState(
+      typeof savedStep === "number" && Number.isInteger(savedStep) && savedStep >= 1 && savedStep <= 5
+        ? savedStep : 1,
+    ),
     [confirming, setConfirming] = useState(false),
+    [finalizing, setFinalizing] = useState(false),
     [draftError, setDraftError] = useState(""),
     [period, setPeriod] = useState(persistedDraft?.period || "7"),
     [start, setStart] = useState(persistedDraft?.start || ""),
@@ -2974,19 +3026,19 @@ function VisitFlowFast({
     [diet, setDiet] = useState(persistedDraft?.diet || prior?.dietAdherence || "Good"),
     [activity, setActivity] = useState(persistedDraft?.activity || prior?.activity || "Regular activity"),
     [barriers, setBarriers] = useState<string[]>(persistedDraft?.barriers || prior?.barriers || ["None"]),
-    [history, setHistory] = useState(persistedDraft?.history ?? prior?.intervalHistory ?? ""),
+    [history, setHistory] = useState(persistedDraft?.history ?? ""),
     [therapy, setTherapy] = useState<string[]>(persistedDraft?.therapy || [p.therapy]),
-    [weight, setWeight] = useState(persistedDraft?.weight ?? String(p.currentWeight || "")),
+    [weight, setWeight] = useState(persistedDraft?.weight ?? ""),
     [bp, setBp] = useState(
-      persistedDraft?.bp ?? prior?.maternalFindings.match(/BP ([^;]+)/)?.[1] ?? "",
+      persistedDraft?.bp ?? "",
     ),
     [hr, setHr] = useState(
-      persistedDraft?.hr ?? prior?.maternalFindings.match(/HR ([^;]+)/)?.[1] ?? "",
+      persistedDraft?.hr ?? "",
     ),
     [edema, setEdema] = useState(
-      persistedDraft?.edema ?? prior?.maternalFindings.match(/edema ([^.;]+)/i)?.[1] ?? "None",
+      persistedDraft?.edema ?? "",
     ),
-    [exam, setExam] = useState(persistedDraft?.exam ?? prior?.maternalFindings ?? ""),
+    [exam, setExam] = useState(persistedDraft?.exam ?? ""),
     [classification, setClassification] = useState(persistedDraft?.classification || p.classification),
     [plan, setPlan] = useState<string[]>(persistedDraft?.plan || [
       p.classification === "A1GDM" && p.therapy.toLowerCase().includes("diet")
@@ -2995,8 +3047,8 @@ function VisitFlowFast({
       "Continue fasting and postprandial glucose monitoring",
     ]),
     [follow, setFollow] = useState(persistedDraft?.follow || data.settings.defaultFollowUp),
-    [nextDate, setNextDate] = useState(persistedDraft?.nextDate ?? p.nextFollowUp),
-    [reviewDate, setReviewDate] = useState(persistedDraft?.reviewDate ?? p.nextFollowUp),
+    [nextDate, setNextDate] = useState(persistedDraft?.nextDate ?? ""),
+    [reviewDate, setReviewDate] = useState(persistedDraft?.reviewDate ?? ""),
     [noMedChange, setNoMedChange] = useState(persistedDraft?.noMedChange ?? true),
     [medChange, setMedChange] = useState(() => normalizeMedicationChangeDraft(
       persistedDraft?.medChange,
@@ -3009,25 +3061,24 @@ function VisitFlowFast({
     )),
     [dietUnchanged, setDietUnchanged] = useState(persistedDraft?.dietUnchanged ?? Boolean(prior)),
     [therapyUnchanged, setTherapyUnchanged] = useState(persistedDraft?.therapyUnchanged ?? Boolean(prior)),
-    [physicalUnchanged, setPhysicalUnchanged] = useState(persistedDraft?.physicalUnchanged ?? Boolean(prior)),
+    [physicalUnchanged, setPhysicalUnchanged] = useState(persistedDraft?.physicalUnchanged ?? false),
     [modality, setModality] = useState(persistedDraft?.modality || prior?.visitModality || "In-person"),
     [smbg, setSmbg] = useState(persistedDraft?.smbg || prior?.smbgAdherence || "4 checks/day"),
     [dietFactors, setDietFactors] = useState<string[]>(
       persistedDraft?.dietFactors || prior?.dietFactors || [],
     ),
-    [symptoms, setSymptoms] = useState<string[]>(persistedDraft?.symptoms || prior?.symptoms || []),
+    [symptoms, setSymptoms] = useState<string[]>(persistedDraft?.symptoms || []),
     [activityFrequency, setActivityFrequency] = useState(
       persistedDraft?.activityFrequency || prior?.activityFrequency || "",
     ),
-    [education, setEducation] = useState<string[]>(persistedDraft?.education || prior?.education || []),
-    [educationNotes, setEducationNotes] = useState(persistedDraft?.educationNotes ?? prior?.educationNotes ?? ""),
-    [fundalHeight, setFundalHeight] = useState(persistedDraft?.fundalHeight ?? prior?.fundalHeight ?? ""),
+    [education, setEducation] = useState<string[]>(persistedDraft?.education || []),
+    [educationNotes, setEducationNotes] = useState(persistedDraft?.educationNotes ?? ""),
+    [fundalHeight, setFundalHeight] = useState(persistedDraft?.fundalHeight ?? ""),
     [fetalSurveillance, setFetalSurveillance] = useState(
-      persistedDraft?.fetalSurveillance ?? prior?.fetalSurveillance ?? "",
+      persistedDraft?.fetalSurveillance ?? "",
     ),
-    [deliveryPlanning, setDeliveryPlanning] = useState(
-      persistedDraft?.deliveryPlanning ?? prior?.deliveryPlanning ?? "",
-    );
+    [deliveryPlanning, setDeliveryPlanning] = useState(persistedDraft?.deliveryPlanning ?? "");
+  const visitGestation = gestationAt(p.edd, identity.visitDate);
   const reviewReadings = filterReviewReadings(allReadings, period, start, end),
     stats = analyze(reviewReadings, data.settings),
     pattern = glucosePattern(stats),
@@ -3037,26 +3088,27 @@ function VisitFlowFast({
         : `previous ${period} days`;
   const presentationTherapy = formatTherapy(therapyAtStart) || therapy.join(", ") || p.therapy,
     assessmentDraft = `${age(p.dob)}-year-old G${p.gravida}P${p.para} at ${gestation(p.edd)} with ${classification}${therapyAtStart.length ? ` on ${presentationTherapy}` : ""}, presenting for ${type === "Follow-Up" ? "follow-up" : type.toLowerCase()}. Review of the ${periodLabel} demonstrates ${pattern.toLowerCase()}${stats.fasting.count ? `, with ${stats.fasting.above} of ${stats.fasting.count} fasting readings above goal` : ""}. Overall, ${stats.atGoal}% of readings are within target. Diet adherence is ${diet.toLowerCase()} and patient reports ${activity.toLowerCase()}.`;
-  const assessmentEdited = useRef(Boolean(persistedDraft?.assessment));
-  const [assessment, setAssessment] = useState(persistedDraft?.assessment || assessmentDraft),
+  const assessmentEdited = useRef(persistedDraft?.assessmentEdited ?? Boolean(persistedDraft?.assessment));
+  const [manualAssessment, setAssessment] = useState(persistedDraft?.assessment ?? ""),
     [summary, setSummary] = useState(
       persistedDraft?.summary || `${gestation(p.edd)} G${p.gravida}P${p.para} with ${classification}. ${period === "7" ? "Seven-day" : `${periodLabel[0].toUpperCase() + periodLabel.slice(1)}`} glucose log reviewed. Fasting values are above goal in ${stats.fasting.above}/${stats.fasting.count} readings while postprandial values are ${stats.postAbove < 30 ? "predominantly at goal" : "not fully at goal"}. Patient reports ${diet.toLowerCase()} dietary adherence and ${activity.toLowerCase()}. Continue ${presentationTherapy.toLowerCase()} and ${data.settings.monitoring} postprandial monitoring. Glucose log to be reviewed again ${follow}.`,
     );
-  useEffect(() => {
-    if (!assessmentEdited.current) setAssessment(assessmentDraft);
-  }, [period, start, end, diet, activity, classification, type]);
+  const assessment = assessmentEdited.current ? manualAssessment : assessmentDraft;
+  useEffect(() => { if (bodyRef.current) bodyRef.current.scrollTop = 0; }, [step, confirming]);
   const draftPayload: WeeklyVisitDraft = {
+    visitId: identity.visitId, visitDate: identity.visitDate, therapyAtStart,
     kind: "weekly-follow-up", step, period, start, end, type, diet, activity,
     barriers, history, therapy, weight, bp, hr, edema, exam, classification,
     plan, follow, nextDate, reviewDate, noMedChange, medChange, dietUnchanged,
     therapyUnchanged, physicalUnchanged, modality, smbg, dietFactors, symptoms,
     activityFrequency, education, educationNotes, fundalHeight,
-    fetalSurveillance, deliveryPlanning, assessment, summary,
+    fetalSurveillance, deliveryPlanning, assessment, summary, assessmentEdited: assessmentEdited.current,
   };
   const persistDraft = async () => {
     try {
-      await clinicalDataApi.saveDraft(p.id, draftPayload);
-      draftSaved(draftPayload);
+      const write = draftQueue.current.catch(() => {}).then(() => draftSaved(draftPayload));
+      draftQueue.current = write;
+      await write;
       setDraftError("");
     } catch {
       setDraftError("Draft could not be saved to the clinical database.");
@@ -3065,7 +3117,7 @@ function VisitFlowFast({
   };
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      persistDraft().catch(() => {});
+      if (!finalizingRef.current) persistDraft().catch(() => {});
     }, 600);
     return () => window.clearTimeout(timer);
   }, [step, period, start, end, type, diet, activity, barriers, history, therapy,
@@ -3151,15 +3203,15 @@ function VisitFlowFast({
       provisional: Visit = {
         id: "validation",
         patientId: p.id,
-        date: localDateToday(),
+        date: identity.visitDate,
         type,
-        gestationalAge: gestation(p.edd),
+        gestationalAge: visitGestation,
         classification,
         control: pattern,
         provider: data.settings.displayName,
         status: "Draft",
         intervalHistory: history,
-        maternalFindings: `Weight ${weight || "not recorded"}; BP ${bp || "not recorded"}; HR ${hr || "not recorded"}; edema ${edema}. ${exam}`,
+        maternalFindings: `Weight ${weight || "not recorded"}; BP ${bp || "not recorded"}; HR ${hr || "not recorded"}; edema ${edema || "not recorded"}. ${exam}`,
         assessment,
         plan: plan.join("; "),
         medicationChanges: medText,
@@ -3193,15 +3245,18 @@ function VisitFlowFast({
       );
   }, [confirming]);
   const finalize = async () => {
+    if (finalizingRef.current) return;
     if (!medicationChangeIsComplete(noMedChange, medChange)) {
       alert(
         "Complete and manually confirm the medication change, including pre-visit and post-visit timing, before finalizing.",
       );
       return;
     }
-    const id = newId("visit"),
-      date = localDateToday(),
-      maternal = `Weight ${weight || "not recorded"}; BP ${bp || "not recorded"}; HR ${hr || "not recorded"}; edema ${edema}. ${exam}`,
+    finalizingRef.current = true;
+    setFinalizing(true);
+    const id = identity.visitId,
+      date = identity.visitDate,
+      maternal = `Weight ${weight || "not recorded"}; BP ${bp || "not recorded"}; HR ${hr || "not recorded"}; edema ${edema || "not recorded"}. ${exam}`,
       base =
         therapyAtStart.find(
           (x) =>
@@ -3247,7 +3302,7 @@ function VisitFlowFast({
       patientId: p.id,
       date,
       type,
-      gestationalAge: gestation(p.edd),
+      gestationalAge: visitGestation,
       classification,
       control: pattern,
       provider: data.settings.displayName,
@@ -3294,34 +3349,33 @@ function VisitFlowFast({
       edema,
       originalNote: summary,
     };
-    const meds = updateActiveMedicationList(
-        data.medications,
-        p.id,
-        id,
-        date,
-        change,
-        data.settings.displayName,
-      ),
-      updated = {
-        ...p,
-        currentWeight: Number(weight) || p.currentWeight,
-        classification: classification as Patient["classification"],
-        therapy: formatTherapy(therapyAfterVisit) || presentationTherapy,
-        nextFollowUp: nextDate,
-      };
     try {
-      await save({
-        ...data,
-        patients: data.patients.map((x) => (x.id === p.id ? updated : x)),
-        visits: [v, ...data.visits],
-        medications: meds,
-      });
-      await clinicalDataApi.deleteDraft(p.id);
-      draftSaved(null);
-      report();
+      await persistDraft();
+      await save((current) => ({
+        ...current,
+        patients: current.patients.map((patient) => patient.id === p.id ? {
+          ...patient,
+          currentWeight: Number(weight) || patient.currentWeight,
+          classification: classification as Patient["classification"],
+          therapy: formatTherapy(therapyAfterVisit) || presentationTherapy,
+          nextFollowUp: nextDate,
+        } : patient),
+        visits: [v, ...current.visits],
+        medications: updateActiveMedicationList(current.medications, p.id, id, date, change, data.settings.displayName),
+      }));
     } catch {
       alert("The visit was not finalized because it could not be saved securely. Your draft remains available.");
+      finalizingRef.current = false;
+      setFinalizing(false);
+      return;
     }
+    try {
+      await draftSaved(null);
+    } catch {
+      // The saved encounter ID also prevents a leftover draft from being reopened.
+      alert("The visit was finalized, but draft cleanup could not be saved.");
+    }
+    report();
   };
   const SummaryBar = () => (
     <div className="visit-glucose-summary">
@@ -3389,7 +3443,7 @@ function VisitFlowFast({
                 {fullName(p)} · {gestation(p.edd)} · {type}
               </p>
             </span>
-            <button onClick={() => setConfirming(false)}>
+            <button disabled={finalizing} onClick={() => setConfirming(false)}>
               <X />
             </button>
           </div>
@@ -3429,10 +3483,10 @@ function VisitFlowFast({
             </Section>
           </div>
           <div className="modal-foot">
-            <Btn kind="secondary" onClick={() => setConfirming(false)}>
+            <Btn kind="secondary" disabled={finalizing} onClick={() => setConfirming(false)}>
               Back to Edit
             </Btn>
-            <Btn onClick={finalize}>Finalize Visit</Btn>
+            <Btn disabled={finalizing} onClick={finalize}>Finalize Visit</Btn>
           </div>
         </div>
       </div>
@@ -3456,14 +3510,16 @@ function VisitFlowFast({
       <div className="modal visit-modal">
         <div className="modal-head">
           <span>
-            <small>NEW VISIT · PRIOR DATA CARRIED FORWARD</small>
+            <small>{persistedDraft ? "VISIT DRAFT" : "NEW VISIT"} · {fmt(identity.visitDate)}</small>
             <h2>{type}</h2>
             <p>
-              {fullName(p)} · MRN {p.mrn} · {gestation(p.edd)} · G{p.gravida}P
+              {fullName(p)} · MRN {p.mrn} · {visitGestation} · G{p.gravida}P
               {p.para} · {p.referringOb}, {p.obPractice}
             </p>
           </span>
-          <button onClick={close}>
+          <button aria-label="Save draft and close" onClick={() => {
+            persistDraft().then(close).catch(() => {});
+          }}>
             <X />
           </button>
         </div>
@@ -3486,7 +3542,7 @@ function VisitFlowFast({
             </button>
           ))}
         </div>
-        <div className="modal-body">
+        <div className="modal-body" ref={bodyRef}>
           {step === 1 && (
             <Section title="Interval History">
               <div className="section-inline-head">
@@ -3682,7 +3738,7 @@ function VisitFlowFast({
                 <Select
                   label="Edema"
                   value={edema}
-                  items={["None", "Trace", "1+", "2+", "3+", "4+"]}
+                  items={["", "None", "Trace", "1+", "2+", "3+", "4+"]}
                   onChange={setEdema}
                 />
                 <label className="field wide">
@@ -3900,9 +3956,9 @@ function VisitFlowFast({
           </Btn>
           <span>{step} of 5</span>
           {step < 5 ? (
-            <Btn onClick={() => setStep(step + 1)}>Continue →</Btn>
+            <Btn key="continue" onClick={() => setStep((current) => Math.min(current + 1, 5))}>Continue →</Btn>
           ) : (
-            <Btn onClick={() => setConfirming(true)}>Review & Finalize</Btn>
+            <Btn key="review" onClick={() => setConfirming(true)}>Review & Finalize</Btn>
           )}
         </div>
       </div>
@@ -5510,6 +5566,7 @@ function ReportViewPdf({
   data,
   p,
   reportId,
+  visitId,
   close,
   backToVisit,
   saveReport,
@@ -5517,6 +5574,7 @@ function ReportViewPdf({
   data: AppData;
   p: Patient;
   reportId?: string;
+  visitId?: string;
   close: () => void;
   backToVisit: () => void;
   saveReport: (r: ReportType) => void | Promise<unknown>;
@@ -5528,9 +5586,9 @@ function ReportViewPdf({
   const selectedReport = reportId
       ? data.reports.find((r) => r.id === reportId)
       : undefined,
-    selectedIsCurrent = selectedReport?.snapshot?.schemaVersion === 4,
-    latestVisit = selectedReport?.visitId
-      ? data.visits.find((v) => v.id === selectedReport.visitId)
+    selectedVisitId = selectedReport?.visitId || visitId,
+    latestVisit = selectedVisitId
+      ? data.visits.find((v) => v.id === selectedVisitId && v.patientId === p.id)
       : data.visits
           .filter(
             (v) =>
@@ -5542,21 +5600,30 @@ function ReportViewPdf({
             (b.date + (b.finalizedAt || "")).localeCompare(
               a.date + (a.finalizedAt || ""),
             ),
-          )[0],
-    latestVersion = selectedIsCurrent
-      ? selectedReport?.visitVersion || latestVisit?.version || 1
-      : latestVisit?.version || 1;
+          )[0];
   // Opening a saved report preserves its historical snapshot. Generating a new
   // report uses current patient demographics so corrected identifiers, dates,
   // and referring-provider details are not inherited from an older visit.
-  const existing = selectedIsCurrent ? selectedReport : undefined;
+  const existing = selectedReport?.snapshot ? selectedReport : undefined;
+  const requestedVersion = selectedReport?.visitVersion;
+  let reportVisit = latestVisit;
+  if (latestVisit && requestedVersion && requestedVersion !== (latestVisit.version || 1)) {
+    const historical = latestVisit.versions?.find((version) => version.version === requestedVersion);
+    try {
+      const archived = historical ? JSON.parse(historical.snapshot) as Visit : undefined;
+      reportVisit = archived?.id === latestVisit.id && archived?.patientId === p.id
+        ? archived : undefined;
+    } catch {
+      reportVisit = undefined;
+    }
+  }
   const snapshotRef = useRef<ReportSnapshot | null>(null);
   if (!snapshotRef.current) {
     snapshotRef.current = existing?.snapshot || {
       patient: clone(patientForNewReport(p, latestVisit)),
-      visit: latestVisit ? clone(latestVisit) : undefined,
+      visit: reportVisit ? clone(reportVisit) : undefined,
       readings: clone(
-        latestVisit?.glucoseSnapshot ||
+        reportVisit?.glucoseSnapshot ||
           data.readings.filter((x) => x.patientId === p.id),
       ),
       medications: [],
@@ -5606,7 +5673,11 @@ function ReportViewPdf({
   const [clinicalSummary, setClinicalSummary] = useState<ClinicalSummaryData>(
     () =>
       snapshot.clinicalSummary ||
-      buildClinicalSummary(rp, visit, snapshot.medications, s, period),
+      {
+        ...buildClinicalSummary(rp, visit, snapshot.medications, s, period),
+        impression: visit ? model.assessment : "",
+        plan: visit ? [model.plan] : [],
+      },
   );
   const generatedDate = snapshot.generatedAt.slice(0, 10),
     safe = (value: string) =>
@@ -5643,12 +5714,7 @@ function ReportViewPdf({
     ["OB Practice", rp.obPractice],
   ].filter(([, value]) => value && value !== "—");
   const maternal = [model.maternalFindings].filter(Boolean);
-  const planText = reportPlanItems(rp, visit)
-      .map(
-        (x) =>
-          `${x.replace(/^RD referral$/, "Registered Dietitian referral placed").replace(/[.!?]+$/g, "")}.`,
-      )
-      .join(" "),
+  const planText = visit ? model.plan : "",
     noChange =
       !visit?.medicationChanges ||
       visit.medicationChanges.toLowerCase().includes("no medication") ||
@@ -5707,7 +5773,7 @@ function ReportViewPdf({
         .from(source)
         .save();
       pdfCreated = true;
-      await saveReport(reportRecord);
+      if (!existing) await saveReport(reportRecord);
     } catch (error) {
       console.error("Local PDF generation failed", error);
       setPdfError(
@@ -5848,12 +5914,12 @@ function ReportViewPdf({
           ) : null}
           {visit?.assessment && (
             <R title="Assessment">
-              <p>{visit.assessment}</p>
+              <p style={{ whiteSpace: "pre-wrap" }}>{visit.assessment}</p>
             </R>
           )}
           {planText && (
             <R title="Plan">
-              <p>{planText}</p>
+              <p style={{ whiteSpace: "pre-wrap" }}>{planText}</p>
             </R>
           )}
           {visit && (
@@ -5882,7 +5948,7 @@ function ReportViewPdf({
           {visit?.summary && (
             <section className="r clinician-summary">
               <h2>Clinician Summary / Comments</h2>
-              <p>{visit.summary}</p>
+              <p style={{ whiteSpace: "pre-wrap" }}>{visit.summary}</p>
             </section>
           )}
           {followUpParts.length > 0 && (

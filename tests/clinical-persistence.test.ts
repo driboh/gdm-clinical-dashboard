@@ -81,6 +81,25 @@ test("weekly visit drafts include the complete editable workflow", () => {
   assert.match(dashboard, /await persistDraft\(\)/);
 });
 
+test("new encounters and resumed drafts have separate entry points and stable identities", () => {
+  const dashboard = read("app/DashboardClient.tsx");
+  const flow = dashboard.slice(dashboard.indexOf("function VisitFlowFast("));
+  assert.match(dashboard, /const newVisit = \(\) => setVisitOpen\(\{ visitId: newId\("visit"\), visitDate: localDateToday\(\) \}\)/);
+  assert.match(dashboard, /savedDraft=\{patientDrafts.find\(\(draft\) => draft.visitId === visitOpen.visitId\)\}/);
+  assert.match(dashboard, /onClick=\{\(\) => setVisitOpen\(draft\)\}/);
+  assert.match(flow, /const id = identity.visitId,\s*date = identity.visitDate/);
+  assert.match(flow, /Math.min\(current \+ 1, 5\)/);
+  assert.match(flow, /visits: \[v, \.\.\.current.visits\]/);
+  assert.doesNotMatch(flow.split("function GlobalVisits")[0], /prior\?\.(intervalHistory|maternalFindings|symptoms|education)/);
+});
+
+test("patient report rows open the selected saved report ID", () => {
+  const dashboard = read("app/DashboardClient.tsx");
+  assert.match(dashboard, /reports\.map\(\(savedReport\)/);
+  assert.match(dashboard, /onClick=\{\(\) => report\(savedReport\.id\)\}/);
+  assert.match(dashboard, /snapshotRef\.current = existing\?\.snapshot/);
+});
+
 test("critical saves are serialized and failures reload authoritative PostgreSQL state", () => {
   const dashboard = read("app/DashboardClient.tsx");
   assert.match(dashboard, /const saveQueue = useRef<Promise<unknown>>/);
@@ -112,7 +131,7 @@ test("portal imports use authoritative server rows and one transaction", () => {
 
 test("PDF report persistence is awaited and reports partial failure accurately", () => {
   const dashboard = read("app/DashboardClient.tsx");
-  assert.match(dashboard, /pdfCreated = true;\s*await saveReport\(reportRecord\)/);
+  assert.match(dashboard, /pdfCreated = true;\s*if \(!existing\) await saveReport\(reportRecord\)/);
   assert.match(dashboard, /The PDF downloaded, but its report record could not be saved/);
 });
 
