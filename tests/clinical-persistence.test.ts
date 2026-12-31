@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import test from "node:test";
 import { localDateToday } from "../app/lib/dateOnly.ts";
+import { clinicalDataApi, ClinicalRequestError, type VisitWrite } from "../app/lib/clinicalDataApi.ts";
 
 const read = (path: string) => fs.readFileSync(path, "utf8");
 
@@ -89,7 +90,7 @@ test("new encounters and resumed drafts have separate entry points and stable id
   assert.match(dashboard, /onClick=\{\(\) => setVisitOpen\(draft\)\}/);
   assert.match(flow, /const id = identity.visitId,\s*date = identity.visitDate/);
   assert.match(flow, /Math.min\(current \+ 1, 5\)/);
-  assert.match(flow, /visits: \[v, \.\.\.current.visits\]/);
+  assert.match(dashboard, /visits: \[visit, \.\.\.current.visits.filter/);
   assert.doesNotMatch(flow.split("function GlobalVisits")[0], /prior\?\.(intervalHistory|maternalFindings|symptoms|education)/);
 });
 
@@ -109,7 +110,27 @@ test("critical saves are serialized and failures reload authoritative PostgreSQL
   assert.match(dashboard, /\.then\(\(\) => clinicalDataApi\.save\(stamped\)\)/);
   assert.match(dashboard, /latestData\.current = confirmed/);
   assert.match(dashboard, /reloaded last confirmed data/);
-  assert.match(dashboard, /The visit was not finalized because it could not be saved securely/);
+  assert.match(dashboard, /Save status is unknown/);
+});
+
+test("finalization has a deadline and rejects an unconfirmed or different version", async (t) => {
+  const visit = {id:"fictional",version:2,finalizedAt:"2026-12-30T12:00:00Z"};
+  const write = {visit} as VisitWrite;
+  const responses = [
+    new Response(null,{status:401}),
+    Response.json({ok:true,persisted:true,visit:{...visit,version:1}}),
+    Response.json({ok:true,persisted:false}),
+    Response.json({ok:true,persisted:true,visit}),
+  ];
+  t.mock.method(globalThis,"fetch",async (_url:unknown, options:RequestInit) => {
+    assert.ok(options.signal);
+    assert.equal(options.method,"POST");
+    return responses.shift()!;
+  });
+  await assert.rejects(clinicalDataApi.finalize(write), (e:unknown)=>e instanceof ClinicalRequestError && e.status===401);
+  await assert.rejects(clinicalDataApi.finalize(write), /Unconfirmed/);
+  assert.equal(await clinicalDataApi.finalize(write,true),null);
+  assert.deepEqual(await clinicalDataApi.finalize(write,true),visit);
 });
 
 test("glucose edits and deletions compose from the latest optimistic state", () => {

@@ -66,7 +66,7 @@ import {
 import { PatientPortalCard } from "./components/PatientPortalCard";
 import { SubmissionQueue } from "./components/SubmissionQueue";
 import { mergePortalSnapshot, patientPortalApi } from "./lib/patientPortalApi";
-import { clinicalDataApi } from "./lib/clinicalDataApi";
+import { clinicalDataApi, ClinicalRequestError, type VisitWrite } from "./lib/clinicalDataApi";
 import {
   medicationChangeIsComplete,
   normalizeMedicationChangeDraft,
@@ -611,6 +611,25 @@ export default function Home() {
       throw error;
     }
   };
+  const finalizeEncounter = async (write: VisitWrite, checkOnly: boolean) => {
+    const pending = saveQueue.current.catch(() => undefined).then(async () => {
+      const visit = await clinicalDataApi.finalize(write, checkOnly);
+      if (!visit) return false;
+      const current = latestData.current;
+      const next = {
+        ...current,
+        visits: [visit, ...current.visits.filter(v => v.id !== visit.id)],
+        patients: current.patients.map(p => p.id === visit.patientId ? write.patient : p),
+        medications: [...current.medications.filter(m => m.patientId !== visit.patientId), ...write.medications],
+      };
+      latestData.current = next;
+      setData0(next);
+      setSaved("✓ Visit finalized and saved");
+      return true;
+    });
+    saveQueue.current = pending.catch(() => undefined);
+    return pending;
+  };
   const patient =
     data.patients.find((x) => x.id === patientId) || data.patients[0];
   const patientDrafts = (patient ? weeklyDrafts(drafts[patient.id], patient.id) : [])
@@ -779,6 +798,7 @@ export default function Home() {
               tab={tab}
               setTab={setTab}
               save={save}
+              finalizeEncounter={finalizeEncounter}
               edit={() => setPatientModal("edit")}
               newVisit={newVisit}
               report={(savedReportId) => setReportPatient(savedReportId ?? patient.id)}
@@ -847,7 +867,7 @@ export default function Home() {
             return write;
           }}
           close={() => setVisitOpen(null)}
-          save={save}
+          finalizeEncounter={finalizeEncounter}
           report={() => {
             setReportVisitId(visitOpen.visitId);
             setVisitOpen(null);
@@ -885,12 +905,12 @@ export default function Home() {
             setPage("Patient");
           }}
           saveReport={(r) =>
-            save({
-              ...data,
-              reports: data.reports.some((x) => x.id === r.id)
-                ? data.reports.map((x) => (x.id === r.id ? r : x))
-                : [r, ...data.reports],
-            })
+            save((current) => ({
+              ...current,
+              reports: current.reports.some((x) => x.id === r.id)
+                ? current.reports
+                : [r, ...current.reports],
+            }))
           }
         />
       )}{" "}
@@ -906,7 +926,7 @@ export default function Home() {
             )!
           }
           data={data}
-          save={save}
+          finalizeEncounter={finalizeEncounter}
           close={() => setDetailVisit(null)}
         />
       )}
@@ -1189,6 +1209,7 @@ function PatientsPage({
 }
 
 function PatientPage({
+  finalizeEncounter,
   data,
   p,
   tab,
@@ -1207,6 +1228,7 @@ function PatientPage({
   edit: () => void;
   newVisit: () => void;
   report: (savedReportId?: string) => void;
+  finalizeEncounter: FinalizeEncounter;
   allPatients: () => void;
 }) {
   const readings = data.readings.filter((x) => x.patientId === p.id),
@@ -1280,10 +1302,10 @@ function PatientPage({
       )}{" "}
       {tab === "Visits" && (
         <PatientVisits
+          finalizeEncounter={finalizeEncounter}
           visits={visits}
           newVisit={newVisit}
           data={data}
-          save={save}
         />
       )}{" "}
       {tab === "Medications" && (
@@ -1724,15 +1746,15 @@ function Glucose({
 }
 
 function PatientVisits({
+  finalizeEncounter,
   visits,
   newVisit,
   data,
-  save,
 }: {
   visits: Visit[];
   newVisit: () => void;
   data: AppData;
-  save: (d: AppData) => void;
+  finalizeEncounter: FinalizeEncounter;
 }) {
   const [selectedId, setSelectedId] = useState<string | null>(null),
     selected = data.visits.find((v) => v.id === selectedId);
@@ -1766,7 +1788,7 @@ function PatientVisits({
             data.patients.find((p) => p.id === selected.patientId) || null
           }
           data={data}
-          save={save}
+          finalizeEncounter={finalizeEncounter}
           close={() => setSelectedId(null)}
         />
       )}
@@ -2973,23 +2995,90 @@ function weeklyDrafts(record: unknown, patientId: string): WeeklyVisitDraft[] {
   } as WeeklyVisitDraft];
 }
 
+type FinalizeEncounter = (write: VisitWrite, checkOnly: boolean) => Promise<boolean>;
+
+function visitWrite(visit: Visit, previousPatient: Patient, patient: Patient,
+  previous: Medication[], updated: Medication[]): VisitWrite {
+  const belongs = (m: Medication) => m.patientId === visit.patientId;
+  return { visit, patient, previousPatient, previousMedications: previous.filter(belongs), medications: updated.filter(belongs) };
+}
+
+function useVisitSubmission(finalize: FinalizeEncounter) {
+  const locked = useRef(false);
+  const pending = useRef<VisitWrite | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [message, setMessage] = useState("");
+  const [checking, setChecking] = useState(false);
+  const [savedVisit, setSavedVisit] = useState(false);
+  const submit = async (write: VisitWrite, complete: () => void) => {
+    if (locked.current) return;
+    locked.current = true;
+    setBusy(true);
+    setMessage("");
+    const attempt = pending.current || write;
+    let checkOnly = Boolean(pending.current);
+    pending.current = attempt;
+    setChecking(checkOnly);
+    try {
+      let confirmed;
+      try {
+        confirmed = await finalize(attempt, checkOnly);
+      } catch (error) {
+        if (checkOnly || error instanceof ClinicalRequestError && [400, 401, 403, 409].includes(error.status)) throw error;
+        checkOnly = true;
+        setChecking(true);
+        confirmed = await finalize(attempt, true);
+      }
+      if (confirmed) {
+        pending.current = null;
+        setSavedVisit(true);
+        complete();
+        return;
+      }
+      pending.current = null;
+      setMessage("No saved version was found. Your entries are intact. Use the finalization button to retry.");
+    } catch (error) {
+      const status = error instanceof ClinicalRequestError ? error.status : 0;
+      if (!checkOnly && [400, 401, 403].includes(status)) pending.current = null;
+      setMessage(status === 401 || status === 403
+        ? "Sign in again in another tab, then return here. Keep this review open to preserve your entries."
+        : status === 409
+          ? "The visit or patient changed. Keep this review open and compare the saved record in another tab before proceeding."
+          : status === 400 ? "Check the visit details before trying again. Your entries are intact."
+          : "Save status is unknown. Keep this review open and select Check save status before retrying.");
+    } finally {
+      locked.current = false;
+      setBusy(false);
+    }
+  };
+  const blocked = busy || Boolean(pending.current);
+  const label = busy ? checking ? "Checking save…" : "Saving visit…" : pending.current ? "Check save status" : "";
+  const feedback = message ? <span role="alert" className="form-error">{message}</span>
+    : busy ? <span role="status">{checking ? "Verifying the saved version…" : "Waiting for database confirmation…"}</span> : null;
+  const resetFeedback = () => {
+    setMessage("");
+    setSavedVisit(false);
+  };
+  return { submit, locked, busy, blocked, label, feedback, savedVisit, resetFeedback };
+}
+
 function VisitFlowFast({
+  finalizeEncounter,
   identity,
   p,
   data,
   savedDraft,
   draftSaved,
   close,
-  save,
   report,
 }: {
+  finalizeEncounter: FinalizeEncounter;
   identity: VisitDraftIdentity;
   p: Patient;
   data: AppData;
   savedDraft?: unknown;
   draftSaved: (draft: WeeklyVisitDraft | null) => Promise<void>;
   close: () => void;
-  save: (update: (current: AppData) => AppData) => Promise<unknown>;
   report: () => void;
 }) {
   const persistedDraft = savedDraft && typeof savedDraft === "object"
@@ -3009,13 +3098,12 @@ function VisitFlowFast({
   const savedStep = persistedDraft?.step;
   const bodyRef = useRef<HTMLDivElement>(null);
   const draftQueue = useRef<Promise<void>>(Promise.resolve());
-  const finalizingRef = useRef(false);
+  const submission = useVisitSubmission(finalizeEncounter);
   const [step, setStep] = useState(
       typeof savedStep === "number" && Number.isInteger(savedStep) && savedStep >= 1 && savedStep <= 5
         ? savedStep : 1,
     ),
     [confirming, setConfirming] = useState(false),
-    [finalizing, setFinalizing] = useState(false),
     [draftError, setDraftError] = useState(""),
     [period, setPeriod] = useState(persistedDraft?.period || "7"),
     [start, setStart] = useState(persistedDraft?.start || ""),
@@ -3117,7 +3205,7 @@ function VisitFlowFast({
   };
   useEffect(() => {
     const timer = window.setTimeout(() => {
-      if (!finalizingRef.current) persistDraft().catch(() => {});
+      if (!submission.locked.current) persistDraft().catch(() => {});
     }, 600);
     return () => window.clearTimeout(timer);
   }, [step, period, start, end, type, diet, activity, barriers, history, therapy,
@@ -3245,15 +3333,13 @@ function VisitFlowFast({
       );
   }, [confirming]);
   const finalize = async () => {
-    if (finalizingRef.current) return;
+    if (submission.locked.current) return;
     if (!medicationChangeIsComplete(noMedChange, medChange)) {
       alert(
         "Complete and manually confirm the medication change, including pre-visit and post-visit timing, before finalizing.",
       );
       return;
     }
-    finalizingRef.current = true;
-    setFinalizing(true);
     const id = identity.visitId,
       date = identity.visitDate,
       maternal = `Weight ${weight || "not recorded"}; BP ${bp || "not recorded"}; HR ${hr || "not recorded"}; edema ${edema || "not recorded"}. ${exam}`,
@@ -3349,33 +3435,20 @@ function VisitFlowFast({
       edema,
       originalNote: summary,
     };
-    try {
-      await persistDraft();
-      await save((current) => ({
-        ...current,
-        patients: current.patients.map((patient) => patient.id === p.id ? {
-          ...patient,
-          currentWeight: Number(weight) || patient.currentWeight,
-          classification: classification as Patient["classification"],
-          therapy: formatTherapy(therapyAfterVisit) || presentationTherapy,
-          nextFollowUp: nextDate,
-        } : patient),
-        visits: [v, ...current.visits],
-        medications: updateActiveMedicationList(current.medications, p.id, id, date, change, data.settings.displayName),
-      }));
-    } catch {
-      alert("The visit was not finalized because it could not be saved securely. Your draft remains available.");
-      finalizingRef.current = false;
-      setFinalizing(false);
-      return;
-    }
-    try {
-      await draftSaved(null);
-    } catch {
-      // The saved encounter ID also prevents a leftover draft from being reopened.
-      alert("The visit was finalized, but draft cleanup could not be saved.");
-    }
-    report();
+    const patient = {
+      ...p,
+      currentWeight: Number(weight) || p.currentWeight,
+      classification: classification as Patient["classification"],
+      therapy: formatTherapy(therapyAfterVisit) || presentationTherapy,
+      nextFollowUp: nextDate,
+    };
+    const medications = updateActiveMedicationList(data.medications, p.id, id, date, change, data.settings.displayName);
+    const visit = stampFinalizedVisits({ ...data, visits: [v] }).visits[0];
+    await submission.submit(visitWrite(visit, p, patient, data.medications, medications), () => {
+      // Cleanup can wait for an in-flight autosave. The committed ID hides stale drafts.
+      void draftQueue.current.catch(() => {}).then(() => draftSaved(null)).catch(() => {});
+      report();
+    });
   };
   const SummaryBar = () => (
     <div className="visit-glucose-summary">
@@ -3443,7 +3516,7 @@ function VisitFlowFast({
                 {fullName(p)} · {gestation(p.edd)} · {type}
               </p>
             </span>
-            <button disabled={finalizing} onClick={() => setConfirming(false)}>
+            <button disabled={submission.blocked} onClick={() => { submission.resetFeedback(); setConfirming(false); }}>
               <X />
             </button>
           </div>
@@ -3483,10 +3556,11 @@ function VisitFlowFast({
             </Section>
           </div>
           <div className="modal-foot">
-            <Btn kind="secondary" disabled={finalizing} onClick={() => setConfirming(false)}>
+            <Btn kind="secondary" disabled={submission.blocked} onClick={() => { submission.resetFeedback(); setConfirming(false); }}>
               Back to Edit
             </Btn>
-            <Btn disabled={finalizing} onClick={finalize}>Finalize Visit</Btn>
+            {submission.feedback}
+            <Btn disabled={submission.busy} onClick={finalize}>{submission.label || "Finalize Visit"}</Btn>
           </div>
         </div>
       </div>
@@ -4065,16 +4139,16 @@ function GlobalVisits({
 }
 
 function VersionedVisitDetail({
+  finalizeEncounter,
   visit,
   patient,
   data,
-  save,
   close,
 }: {
   visit: Visit;
   patient: Patient | null;
   data: AppData;
-  save: (d: AppData) => void;
+  finalizeEncounter: FinalizeEncounter;
   close: () => void;
 }) {
   const [mode, setMode] = useState<
@@ -4134,7 +4208,9 @@ function VersionedVisitDetail({
       setMode("view");
     }
   };
-  const refinalize = () => {
+  const submission = useVisitSubmission(finalizeEncounter);
+  const refinalize = async () => {
+    if (!patient || submission.locked.current) return;
     const finalReason = reason === "Other" ? otherReason.trim() : reason;
     if (!finalReason) {
       alert("Reason for Revision is required.");
@@ -4228,13 +4304,10 @@ function VersionedVisitDetail({
         revisionChange,
         data.settings.displayName,
       );
-    save({
-      ...data,
-      patients,
-      medications,
-      visits: data.visits.map((v) => (v.id === visit.id ? updated : v)),
+    const nextPatient = patients.find(p => p.id === patient.id)!;
+    await submission.submit(visitWrite(updated, patient, nextPatient, data.medications, medications), () => {
+      setMode("view");
     });
-    setMode("view");
   };
   const showVersion = (snapshot: string) => {
     try {
@@ -4318,7 +4391,7 @@ function VersionedVisitDetail({
                 {fmt(visit.date)}
               </p>
             </span>
-            <button onClick={() => setMode("edit")}>
+            <button disabled={submission.blocked} onClick={() => { submission.resetFeedback(); setMode("edit"); }}>
               <X />
             </button>
           </div>
@@ -4408,16 +4481,17 @@ function VersionedVisitDetail({
             </Section>
           </div>
           <div className="modal-foot">
-            <Btn kind="secondary" onClick={() => setMode("edit")}>
+            <Btn kind="secondary" disabled={submission.blocked} onClick={() => { submission.resetFeedback(); setMode("edit"); }}>
               Back to Edit
             </Btn>
+            {submission.feedback}
             <Btn
               disabled={
-                !finalReason.trim() || Boolean(medicationChanged && !medSync)
+                submission.busy || !finalReason.trim() || Boolean(medicationChanged && !medSync)
               }
               onClick={refinalize}
             >
-              Refinalize Visit
+              {submission.label || "Refinalize Visit"}
             </Btn>
           </div>
         </div>
@@ -4586,6 +4660,7 @@ function VersionedVisitDetail({
             <b>CURRENT FINALIZED VERSION</b>
             <span>Version {currentVersion}</span>
           </div>
+          {submission.savedVisit && <p role="status">✓ Revised visit finalized and saved</p>}
           <VisitReadOnly visit={visit} />
           <Section title="Version History">
             <div className="version-history">
@@ -5793,7 +5868,7 @@ function ReportViewPdf({
         <div className="toolbar">
           <span>
             <b>OB Report Preview</b>
-            <small>PDF generation occurs locally in this browser</small>
+            <small role="status">{visitId ? "✓ Visit finalized and saved" : "PDF generation occurs locally in this browser"}</small>
           </span>
           <Btn
             kind="secondary"
